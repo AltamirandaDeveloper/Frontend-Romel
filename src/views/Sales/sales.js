@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, Fragment } from 'react'
 import { supabase } from '../../config/supabaseClient'
 import {
   CCard,
@@ -35,8 +35,10 @@ import {
   cilMoney,
   cilTrash,
   cilInfo,
-  cilFilter,
   cilCloudDownload,
+  cilHistory,
+  cilChevronBottom,
+  cilChevronTop,
 } from '@coreui/icons'
 import AlertMessage from '../../components/ui/AlertMessage'
 
@@ -59,6 +61,41 @@ const Sales = () => {
     return localDate.toISOString().slice(0, 16)
   }
 
+  const getLocalDateKey = (value) => {
+    if (!value) return ''
+    const d = new Date(value)
+    if (Number.isNaN(d.getTime())) return String(value).slice(0, 10)
+    const year = d.getFullYear()
+    const month = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${year}-${month}-${day}`
+  }
+
+  const parseDateKey = (dateKey) => {
+    const [year, month, day] = dateKey.split('-').map(Number)
+    return new Date(year, month - 1, day)
+  }
+
+  const formatDateFromKey = (dateKey) => {
+    if (!dateKey) return '-'
+    return parseDateKey(dateKey).toLocaleDateString()
+  }
+
+  const formatTime = (value) => {
+    if (!value) return '-'
+    const d = new Date(value)
+    if (Number.isNaN(d.getTime())) return '-'
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  }
+
+  const getMaxDate = () => getLocalDateKey(new Date())
+
+  const getDateKeyWithOffset = (daysOffset = 0) => {
+    const d = new Date()
+    d.setDate(d.getDate() + daysOffset)
+    return getLocalDateKey(d)
+  }
+
   // Estados principales
   const [activeTab, setActiveTab] = useState(1)
   const [deliveries, setDeliveries] = useState([])
@@ -71,6 +108,20 @@ const Sales = () => {
   const [expenseErrors, setExpenseErrors] = useState({})
   const [deliveryErrors, setDeliveryErrors] = useState({})
   const [settlementErrors, setSettlementErrors] = useState({})
+
+  // Desplegables (cliente + día)
+  const [expandedPendingGroups, setExpandedPendingGroups] = useState({})
+  const [expandedHistoryGroups, setExpandedHistoryGroups] = useState({})
+
+  // Modales adicionales: Historial y Reporte Diario
+  const [historyModal, setHistoryModal] = useState(false)
+  const [reopenHistoryOnClose, setReopenHistoryOnClose] = useState(false)
+  const [historySearch, setHistorySearch] = useState('')
+  const [historyDateFilter, setHistoryDateFilter] = useState('')
+  const [historyPage, setHistoryPage] = useState(1)
+
+  const [dailyReportModal, setDailyReportModal] = useState(false)
+  const [dailyReportDate, setDailyReportDate] = useState(() => getLocalDateKey(new Date()))
 
   // Función helper centralizada para manejar alertas
   const showAlert = (message, type = 'danger') => {
@@ -104,16 +155,6 @@ const Sales = () => {
     }
   }, [alertData])
 
-  // Filtros
-  const [filterPending, setFilterPending] = useState(false)
-  const [filterDate, setFilterDate] = useState('')
-
-  const getMaxDate = () => {
-    const now = new Date()
-    const localDate = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
-    return localDate.toISOString().split('T')[0]
-  }
-
   // Lector de código de barras
   const [barcodeInput, setBarcodeInput] = useState('')
   const barcodeBufferRef = useRef('')
@@ -144,6 +185,7 @@ const Sales = () => {
   // Formulario nueva Nota de Entrega
   const [newDeliveryStore, setNewDeliveryStore] = useState('')
   const [searchClientCode, setSearchClientCode] = useState('')
+  const [pendingClientSearch, setPendingClientSearch] = useState('')
   const [foundStore, setFoundStore] = useState(null)
   const [deliveryItems, setDeliveryItems] = useState([])
   const [bagSearchTerm, setBagSearchTerm] = useState('')
@@ -158,6 +200,7 @@ const Sales = () => {
   const [expensePage, setExpensePage] = useState(1)
   const itemsPerPage = 10
 
+  // Helpers de negocio
   const getPaymentMethodLabel = (method) => {
     switch (method) {
       case 'Bank_Transfer':
@@ -170,43 +213,226 @@ const Sales = () => {
     }
   }
 
-  // APLICACIÓN DEL FILTRO DE PENDIENTES Y FECHA
-  const filteredDeliveries = deliveries.filter((del) => {
-    const matchesPending = filterPending
-      ? !del.invoices || del.invoices.length === 0
-      : true
+  const getLatestInvoice = (del) => {
+    if (!del?.invoices || del.invoices.length === 0) return null
+    return [...del.invoices].sort((a, b) => {
+      const dateDiff = new Date(b.date_billing || 0) - new Date(a.date_billing || 0)
+      if (dateDiff !== 0) return dateDiff
+      return (b.id_invoices || 0) - (a.id_invoices || 0)
+    })[0]
+  }
 
-    let matchesDate = true
-    if (filterDate && del.date_delivery) {
-      const d = new Date(del.date_delivery)
-      const year = d.getFullYear()
-      const month = String(d.getMonth() + 1).padStart(2, '0')
-      const day = String(d.getDate()).padStart(2, '0')
-      const formattedDeliveryDate = `${year}-${month}-${day}`
+  const isDeliveryPending = (del) => !del.invoices || del.invoices.length === 0
 
-      matchesDate = formattedDeliveryDate === filterDate
+  const getInvoicePaymentBreakdown = (invoice) => {
+    if (!invoice) return { cash: 0, transfer: 0, total: 0 }
+    const total = Number(invoice.amount_total) || 0
+    let cash = Number(invoice.amount_cash) || 0
+    let transfer = Number(invoice.amount_transfer) || 0
+
+    if (cash === 0 && transfer === 0 && total > 0 && invoice.payment_status !== 'returned') {
+      if (invoice.payment_method === 'Cash') cash = total
+      else if (invoice.payment_method === 'Bank_Transfer') transfer = total
     }
 
-    return matchesPending && matchesDate
+    return { cash, transfer, total }
+  }
+
+  const getPaymentBreakdownText = (invoice) => {
+    if (!invoice) return 'Sin liquidar'
+    if (invoice.payment_status === 'returned') return 'Devolución total'
+    const { cash, transfer } = getInvoicePaymentBreakdown(invoice)
+    const parts = []
+    if (cash > 0) parts.push(`Efec: $${cash.toFixed(2)}`)
+    if (transfer > 0) parts.push(`Transf: $${transfer.toFixed(2)}`)
+    if (parts.length > 0) return parts.join(' | ')
+    return getPaymentMethodLabel(invoice.payment_method)
+  }
+
+  const getStatusMeta = (del) => {
+    const latestInvoice = getLatestInvoice(del)
+    if (!latestInvoice) return { status: 'pending', color: 'warning', label: 'Pendiente' }
+    if (latestInvoice.payment_status === 'returned') {
+      return { status: 'returned', color: 'dark', label: 'Devuelto' }
+    }
+    return { status: 'paid', color: 'success', label: 'Pagado' }
+  }
+
+  const getGroupStoreLabel = (store) => {
+    if (!store) return 'Sin local'
+    return `${store.code_customer || ''} - Local ${store.number_store || ''}`.trim()
+  }
+
+  const getGroupEmployeeLabel = (groupDeliveries) => {
+    const names = Array.from(
+      new Set(
+        groupDeliveries
+          .map((del) => `${del.users?.first_name || ''} ${del.users?.last_name || ''}`.trim())
+          .filter(Boolean),
+      ),
+    )
+    return names.length > 0 ? names.join(', ') : '-'
+  }
+
+  const getDeliveryItemsList = (del, includeSettlement = false) => {
+    const details = del.delivery_details || []
+    if (details.length === 0) return ['Sin artículos registrados']
+    return details.map((det) => {
+      const name = det.bags?.model_name || `Bolso #${det.bag_id}`
+      if (includeSettlement) {
+        return `${name}: Ent. ${det.delivered_quantity || 0} | Vend. ${det.sold_quantity || 0} | Dev. ${det.returned_quantity || 0}`
+      }
+      return `${name} (x${det.delivered_quantity || 0})`
+    })
+  }
+
+  const groupDeliveriesByClientAndDate = (list) => {
+    const groupsMap = new Map()
+
+    list.forEach((del) => {
+      const dateKey = getLocalDateKey(del.date_delivery)
+      const storeKey = del.id_store ?? del.stores?.code_customer ?? `unknown-${del.delivery_id}`
+      const groupKey = `${storeKey}_${dateKey}`
+
+      if (!groupsMap.has(groupKey)) {
+        groupsMap.set(groupKey, {
+          groupKey,
+          dateKey,
+          store: del.stores,
+          id_store: del.id_store,
+          deliveries: [],
+        })
+      }
+
+      groupsMap.get(groupKey).deliveries.push(del)
+    })
+
+    return Array.from(groupsMap.values()).map((group) => ({
+      ...group,
+      deliveries: [...group.deliveries].sort((a, b) => a.delivery_id - b.delivery_id),
+    }))
+  }
+
+  const togglePendingGroup = (groupKey) => {
+    setExpandedPendingGroups((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }))
+  }
+
+  const toggleHistoryGroup = (groupKey) => {
+    setExpandedHistoryGroups((prev) => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }))
+  }
+
+  // SEPARACIÓN: Pendientes (lista principal) vs Cobradas/Devueltas (Historial)
+  const pendingDeliveries = deliveries.filter(isDeliveryPending)
+  const settledDeliveries = deliveries.filter((del) => !isDeliveryPending(del))
+
+  const pendingSearchQuery = pendingClientSearch.trim().toLowerCase()
+  const groupedPendingDeliveries = groupDeliveriesByClientAndDate(pendingDeliveries).filter(
+    (group) => {
+      if (!pendingSearchQuery) return true
+      const storeText = `${group.store?.code_customer || ''} local ${group.store?.number_store || ''}`
+      return storeText.toLowerCase().includes(pendingSearchQuery)
+    },
+  )
+
+  const filteredSettledDeliveries = settledDeliveries.filter((del) => {
+    if (historyDateFilter && getLocalDateKey(del.date_delivery) !== historyDateFilter) {
+      return false
+    }
+
+    const query = historySearch.trim().toLowerCase()
+    if (!query) return true
+
+    const storeText = `${del.stores?.code_customer || ''} local ${del.stores?.number_store || ''}`.toLowerCase()
+    const userText = `${del.users?.first_name || ''} ${del.users?.last_name || ''}`.toLowerCase()
+    const idText = `#${del.delivery_id}`
+
+    return storeText.includes(query) || userText.includes(query) || idText.includes(query)
   })
 
-  const deliveryTotalPages = Math.max(1, Math.ceil(filteredDeliveries.length / itemsPerPage))
+  const groupedHistoryDeliveries = groupDeliveriesByClientAndDate(filteredSettledDeliveries)
+
+  const deliveryTotalPages = Math.max(1, Math.ceil(groupedPendingDeliveries.length / itemsPerPage))
+  const historyTotalPages = Math.max(1, Math.ceil(groupedHistoryDeliveries.length / itemsPerPage))
   const expenseTotalPages = Math.max(1, Math.ceil(expenses.length / itemsPerPage))
 
-  const paginatedDeliveries = filteredDeliveries.slice(
+  const paginatedPendingGroups = groupedPendingDeliveries.slice(
     (deliveryPage - 1) * itemsPerPage,
     deliveryPage * itemsPerPage,
+  )
+  const paginatedHistoryGroups = groupedHistoryDeliveries.slice(
+    (historyPage - 1) * itemsPerPage,
+    historyPage * itemsPerPage,
   )
   const paginatedExpenses = expenses.slice(
     (expensePage - 1) * itemsPerPage,
     expensePage * itemsPerPage,
   )
 
+  // Datos en vivo para el modal de Reporte Diario
+  const computeDayStats = (dateKey) => {
+    const dayDeliveries = deliveries
+      .filter((del) => dateKey && getLocalDateKey(del.date_delivery) === dateKey)
+      .sort((a, b) => a.delivery_id - b.delivery_id)
+
+    const dayExpenses = expenses
+      .filter((exp) => dateKey && getLocalDateKey(exp.expense_date) === dateKey)
+      .sort((a, b) => a.expense_id - b.expense_id)
+
+    let paid = 0
+    let pending = 0
+    let returned = 0
+    let totalSales = 0
+    let totalCash = 0
+    let totalTransfer = 0
+
+    dayDeliveries.forEach((del) => {
+      const latestInvoice = getLatestInvoice(del)
+      if (!latestInvoice) {
+        pending++
+      } else if (latestInvoice.payment_status === 'returned') {
+        returned++
+      } else {
+        paid++
+        const { cash, transfer, total } = getInvoicePaymentBreakdown(latestInvoice)
+        totalSales += total
+        totalCash += cash
+        totalTransfer += transfer
+      }
+    })
+
+    const totalExpenses = dayExpenses.reduce((sum, exp) => sum + (Number(exp.amount) || 0), 0)
+    const netBalance = totalSales - totalExpenses
+
+    return {
+      dateKey,
+      dayDeliveries,
+      dayExpenses,
+      paid,
+      pending,
+      returned,
+      totalSales,
+      totalCash,
+      totalTransfer,
+      totalExpenses,
+      netBalance,
+    }
+  }
+
+  const dailyReportStats = computeDayStats(dailyReportDate)
+
   // Carga de datos iniciales
   const fetchDeliveries = async () => {
     const { data, error } = await supabase
       .from('delivery_notes')
-      .select('*, stores(code_customer, number_store), users(first_name, last_name), invoices(*)')
+      .select(
+        '*, stores(code_customer, number_store), users(first_name, last_name), invoices(*), delivery_details(detail_id, bag_id, delivered_quantity, sold_quantity, returned_quantity, bags(model_name, sale_price))',
+      )
       .order('delivery_id', { ascending: false })
 
     if (error) showAlert(error.message, 'danger')
@@ -241,12 +467,20 @@ const Sales = () => {
   }, [])
 
   useEffect(() => {
-    setDeliveryPage(1)
-  }, [filteredDeliveries.length])
+    if (deliveryPage > deliveryTotalPages) setDeliveryPage(deliveryTotalPages)
+  }, [deliveryPage, deliveryTotalPages])
 
   useEffect(() => {
-    setExpensePage(1)
-  }, [expenses.length])
+    setHistoryPage(1)
+  }, [historySearch, historyDateFilter])
+
+  useEffect(() => {
+    if (historyPage > historyTotalPages) setHistoryPage(historyTotalPages)
+  }, [historyPage, historyTotalPages])
+
+  useEffect(() => {
+    if (expensePage > expenseTotalPages) setExpensePage(expenseTotalPages)
+  }, [expensePage, expenseTotalPages])
 
   const uploadReceiptToBackend = async (file) => {
     const formData = new FormData()
@@ -451,7 +685,14 @@ const Sales = () => {
     }
   }
 
-  const openSettleModal = async (delivery) => {
+  const openSettleModal = async (delivery, fromHistory = false) => {
+    if (fromHistory) {
+      setHistoryModal(false)
+      setReopenHistoryOnClose(true)
+    } else {
+      setReopenHistoryOnClose(false)
+    }
+
     setSelectedDelivery(delivery)
 
     const [{ data: detailsData }, { data: invoicesData }] = await Promise.all([
@@ -491,6 +732,15 @@ const Sales = () => {
     setPaymentNotes('')
     setReceiptFile(null)
     setSettleModal(true)
+  }
+
+  const closeSettleModal = () => {
+    setSettleModal(false)
+    setSettlementErrors({})
+    if (reopenHistoryOnClose) {
+      setReopenHistoryOnClose(false)
+      setHistoryModal(true)
+    }
   }
 
   const handleSettlementChange = (detailId, field, value) => {
@@ -669,10 +919,11 @@ const Sales = () => {
         }
       }
 
+      setReopenHistoryOnClose(false)
       setSettleModal(false)
       fetchDeliveries()
       fetchBags()
-      showAlert('Liquidación procesada y factura generada con éxito', 'success')
+      showAlert('Liquidación procesada y enviada al Historial con éxito', 'success')
     } catch (error) {
       showAlert(error.message, 'danger')
     } finally {
@@ -720,114 +971,96 @@ const Sales = () => {
     }
   }
 
-  const downloadReportPDF = (reportType) => {
-    const doc = new jsPDF()
-    const now = new Date()
-    const startDate = new Date(now)
+  const getWeeklyDateKeys = () => {
+    const today = new Date()
+    today.setHours(0, 0, 0, 0)
+    const dayOfWeek = today.getDay()
+    const diffToMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1
+    const monday = new Date(today)
+    monday.setDate(today.getDate() - diffToMonday)
 
-    if (reportType === 'weekly') {
-      const dayOfWeek = now.getDay()
-      const diffToMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1
-      startDate.setDate(now.getDate() - diffToMonday)
+    const keys = []
+    for (let d = new Date(monday); d <= today; d.setDate(d.getDate() + 1)) {
+      keys.push(getLocalDateKey(d))
+    }
+    return keys
+  }
+
+  const downloadReportPDF = (reportType, selectedDate = getMaxDate()) => {
+    if (reportType === 'daily' && !selectedDate) {
+      showAlert('Selecciona una fecha válida para generar el reporte.', 'warning')
+      return
     }
 
-    startDate.setHours(0, 0, 0, 0)
+    const doc = new jsPDF({ orientation: 'landscape' })
+    const dateKeys = reportType === 'weekly' ? getWeeklyDateKeys() : [selectedDate]
+    const statsList = dateKeys.map((dk) => computeDayStats(dk))
 
-    const dailyData = {}
-    for (let d = new Date(startDate); d <= now; d.setDate(d.getDate() + 1)) {
-      const dateStr = d.toLocaleDateString()
-      dailyData[dateStr] = { paid: 0, pending: 0, returned: 0, totalSales: 0, totalExpenses: 0 }
-    }
-
-    deliveries.forEach((del) => {
-      const delDate = new Date(del.date_delivery)
-      if (delDate >= startDate && delDate <= now) {
-        const dateStr = delDate.toLocaleDateString()
-        if (dailyData[dateStr]) {
-          const latestInvoice = del.invoices && del.invoices.length > 0 ? del.invoices[0] : null
-
-          if (!latestInvoice) {
-            dailyData[dateStr].pending++
-          } else {
-            if (latestInvoice.payment_status === 'paid') {
-              dailyData[dateStr].paid++
-              dailyData[dateStr].totalSales += Number(latestInvoice.amount_total) || 0
-            } else if (latestInvoice.payment_status === 'returned') {
-              dailyData[dateStr].returned++
-            }
-          }
-        }
-      }
-    })
-
-    expenses.forEach((exp) => {
-      const expDate = new Date(exp.expense_date)
-      if (expDate >= startDate && expDate <= now) {
-        const dateStr = expDate.toLocaleDateString()
-        if (dailyData[dateStr]) {
-          dailyData[dateStr].totalExpenses += Number(exp.amount) || 0
-        }
-      }
-    })
-
-    const tableColumn = [
+    const summaryColumn = [
       'Fecha',
       'Pagadas',
       'Pendientes',
       'Devueltas',
+      'Efectivo',
+      'Transf.',
       'Ingresos',
       'Gastos',
       'Total Neto',
     ]
-    const tableRows = []
 
     let grandTotalSales = 0
+    let grandTotalCash = 0
+    let grandTotalTransfer = 0
     let grandTotalExpenses = 0
     let grandNetTotal = 0
     let totalPending = 0
     let totalPaid = 0
     let totalReturned = 0
 
-    Object.keys(dailyData).forEach((date) => {
-      const day = dailyData[date]
-      const netBalance = day.totalSales - day.totalExpenses
-
-      const rowData = [
-        date,
-        day.paid.toString(),
-        day.pending.toString(),
-        day.returned.toString(),
-        `$${day.totalSales.toFixed(2)}`,
-        `$${day.totalExpenses.toFixed(2)}`,
-        `$${netBalance.toFixed(2)}`,
-      ]
-      tableRows.push(rowData)
-
+    const summaryRows = statsList.map((day) => {
       grandTotalSales += day.totalSales
+      grandTotalCash += day.totalCash
+      grandTotalTransfer += day.totalTransfer
       grandTotalExpenses += day.totalExpenses
-      grandNetTotal += netBalance
-
+      grandNetTotal += day.netBalance
       totalPaid += day.paid
       totalPending += day.pending
       totalReturned += day.returned
+
+      return [
+        formatDateFromKey(day.dateKey),
+        day.paid.toString(),
+        day.pending.toString(),
+        day.returned.toString(),
+        `$${day.totalCash.toFixed(2)}`,
+        `$${day.totalTransfer.toFixed(2)}`,
+        `$${day.totalSales.toFixed(2)}`,
+        `$${day.totalExpenses.toFixed(2)}`,
+        `$${day.netBalance.toFixed(2)}`,
+      ]
     })
 
-    doc.setFontSize(18)
-    const pdfTitle = reportType === 'weekly' ? 'Reporte Semanal (Lun - Hoy)' : 'Reporte Diario'
-    doc.text(`${pdfTitle} de Ventas y Gastos`, 14, 22)
+    doc.setFontSize(16)
+    const pdfTitle =
+      reportType === 'weekly'
+        ? 'Reporte Semanal (Lun - Hoy) de Ventas y Gastos'
+        : 'Reporte Diario de Ventas y Gastos'
+    doc.text(pdfTitle, 14, 18)
 
-    doc.setFontSize(11)
+    doc.setFontSize(10)
     doc.setTextColor(100)
-    doc.text(
-      `Periodo evaluado: ${startDate.toLocaleDateString()} al ${now.toLocaleDateString()}`,
-      14,
-      30,
-    )
+    const periodLabel =
+      reportType === 'weekly'
+        ? `Periodo evaluado: ${formatDateFromKey(dateKeys[0])} al ${formatDateFromKey(
+            dateKeys[dateKeys.length - 1],
+          )}`
+        : `Fecha evaluada: ${formatDateFromKey(selectedDate)}`
+    doc.text(periodLabel, 14, 25)
 
     autoTable(doc, {
-      head: [tableColumn],
-      body: tableRows,
-      startY: 38,
+      head: [summaryColumn],
+      body: summaryRows,
+      startY: 31,
       theme: 'grid',
       headStyles: { fillColor: [41, 128, 185], textColor: 255 },
       alternateRowStyles: { fillColor: [245, 245, 245] },
@@ -837,16 +1070,106 @@ const Sales = () => {
           totalPaid.toString(),
           totalPending.toString(),
           totalReturned.toString(),
+          `$${grandTotalCash.toFixed(2)}`,
+          `$${grandTotalTransfer.toFixed(2)}`,
           `$${grandTotalSales.toFixed(2)}`,
           `$${grandTotalExpenses.toFixed(2)}`,
           `$${grandNetTotal.toFixed(2)}`,
         ],
       ],
       footStyles: { fillColor: [52, 73, 94], textColor: 255, fontStyle: 'bold' },
+      styles: { fontSize: 9, cellPadding: 2.5 },
     })
 
+    // Detalle completo: pendientes, pagadas y devueltas
+    const allReportDeliveries = statsList.flatMap((day) => day.dayDeliveries)
+    const detailStartY = (doc.lastAutoTable?.finalY || 50) + 10
+
+    doc.setFontSize(12)
+    doc.setTextColor(40)
+    doc.text('Detalle de Notas de Entrega (Pendientes, Pagadas y Devueltas)', 14, detailStartY)
+
+    const detailColumns = [
+      '# Nota',
+      'Fecha / Hora',
+      'Local / Cliente',
+      'Empleado',
+      'Artículos',
+      'Estado',
+      'Método / Desglose',
+      'Total',
+    ]
+
+    const detailRows =
+      allReportDeliveries.length > 0
+        ? allReportDeliveries.map((del) => {
+            const latestInvoice = getLatestInvoice(del)
+            const statusMeta = getStatusMeta(del)
+            const settled = Boolean(latestInvoice)
+            const itemsText = getDeliveryItemsList(del, settled).join('\n')
+            const totalText = !latestInvoice
+              ? '-'
+              : latestInvoice.payment_status === 'returned'
+              ? '$0.00'
+              : `$${(Number(latestInvoice.amount_total) || 0).toFixed(2)}`
+
+            return [
+              `#${del.delivery_id}`,
+              `${formatDateFromKey(getLocalDateKey(del.date_delivery))}\n${formatTime(
+                del.date_delivery,
+              )}`,
+              getGroupStoreLabel(del.stores),
+              `${del.users?.first_name || ''} ${del.users?.last_name || ''}`.trim() || '-',
+              itemsText,
+              statusMeta.label,
+              getPaymentBreakdownText(latestInvoice),
+              totalText,
+            ]
+          })
+        : [['-', '-', 'Sin notas registradas en el periodo seleccionado', '-', '-', '-', '-', '-']]
+
+    autoTable(doc, {
+      head: [detailColumns],
+      body: detailRows,
+      startY: detailStartY + 4,
+      theme: 'grid',
+      headStyles: { fillColor: [52, 73, 94], textColor: 255 },
+      alternateRowStyles: { fillColor: [248, 249, 250] },
+      styles: { fontSize: 8, cellPadding: 2, valign: 'middle' },
+    })
+
+    // Detalle de gastos del periodo (si existen)
+    const allReportExpenses = statsList.flatMap((day) => day.dayExpenses)
+    if (allReportExpenses.length > 0) {
+      let expensesStartY = (doc.lastAutoTable?.finalY || 100) + 10
+      if (expensesStartY > 175) {
+        doc.addPage()
+        expensesStartY = 18
+      }
+
+      doc.setFontSize(12)
+      doc.setTextColor(40)
+      doc.text('Detalle de Gastos Operativos', 14, expensesStartY)
+
+      autoTable(doc, {
+        head: [['Fecha / Hora', 'Registrado por', 'Descripción', 'Monto']],
+        body: allReportExpenses.map((exp) => [
+          `${formatDateFromKey(getLocalDateKey(exp.expense_date))} ${formatTime(exp.expense_date)}`,
+          `${exp.users?.first_name || ''} ${exp.users?.last_name || ''}`.trim() || '-',
+          exp.description || '-',
+          `$${(Number(exp.amount) || 0).toFixed(2)}`,
+        ]),
+        startY: expensesStartY + 4,
+        theme: 'grid',
+        headStyles: { fillColor: [183, 149, 11], textColor: 255 },
+        styles: { fontSize: 8, cellPadding: 2 },
+      })
+    }
+
     const fileName =
-      reportType === 'weekly' ? 'Reporte_Semanal_Ventas.pdf' : 'Reporte_Diario_Ventas.pdf'
+      reportType === 'weekly'
+        ? 'Reporte_Semanal_Ventas.pdf'
+        : `Reporte_Diario_${selectedDate}.pdf`
     doc.save(fileName)
   }
 
@@ -862,41 +1185,43 @@ const Sales = () => {
           </CTab>
         </CTabList>
         <CTabContent>
-          {/* TAB 1: NOTAS DE ENTREGA */}
+          {/* TAB 1: NOTAS DE ENTREGA PENDIENTES */}
           <CTabPanel item={1} className={activeTab === 1 ? 'd-block' : 'd-none'}>
             <div className="d-flex justify-content-between mb-3 flex-wrap gap-2">
               <div className="d-flex gap-2 align-items-center flex-wrap">
                 <CFormInput
-                  type="date"
-                  value={filterDate}
-                  max={getMaxDate()}
-                  onChange={(e) => setFilterDate(e.target.value)}
-                  className="shadow-sm"
-                  style={{ maxWidth: '160px' }}
+                  type="search"
+                  aria-label="Buscar notas por cliente o local"
+                  placeholder="Buscar cliente o local..."
+                  value={pendingClientSearch}
+                  onChange={(event) => {
+                    setPendingClientSearch(event.target.value)
+                    setDeliveryPage(1)
+                  }}
+                  style={{ width: 'min(280px, 100%)' }}
                 />
-                {filterDate && (
-                  <CButton color="secondary" variant="ghost" onClick={() => setFilterDate('')}>
-                    Limpiar
-                  </CButton>
-                )}
-
-                <CButton
-                  color={filterPending ? 'secondary' : 'light'}
-                  onClick={() => setFilterPending(!filterPending)}
-                  className="shadow-sm text-nowrap"
-                >
-                  <CIcon icon={cilFilter} className="me-1" />
-                  {filterPending ? 'Mostrando Pendientes' : 'Filtrar Pendientes'}
-                </CButton>
-
                 <CButton
                   color="info"
                   className="text-white shadow-sm text-nowrap"
-                  onClick={() => downloadReportPDF('daily')}
+                  onClick={() => {
+                    if (!dailyReportDate) setDailyReportDate(getMaxDate())
+                    setDailyReportModal(true)
+                  }}
                 >
                   <CIcon icon={cilCloudDownload} className="me-1" />
                   Reporte Diario
                 </CButton>
+
+                <CButton
+                  color="dark"
+                  variant="outline"
+                  className="shadow-sm text-nowrap"
+                  onClick={() => setHistoryModal(true)}
+                >
+                  <CIcon icon={cilHistory} className="me-1" />
+                  Historial
+                </CButton>
+
                 <CButton
                   color="success"
                   className="text-white shadow-sm text-nowrap"
@@ -917,7 +1242,7 @@ const Sales = () => {
 
             <CCard className="shadow-sm border-0">
               <CCardBody>
-                <CTable striped hover responsive align="middle">
+                <CTable hover responsive align="middle">
                   <CTableHead>
                     <CTableRow>
                       <CTableHeaderCell>Local / Cliente</CTableHeaderCell>
@@ -927,62 +1252,141 @@ const Sales = () => {
                     </CTableRow>
                   </CTableHead>
                   <CTableBody>
-                    {paginatedDeliveries.map((del) => {
-                      return (
-                        <CTableRow key={del.delivery_id}>
-                          <CTableDataCell>
-                            {del.stores?.code_customer} - Local {del.stores?.number_store}
-                          </CTableDataCell>
-                          <CTableDataCell>
-                            {del.users?.first_name} {del.users?.last_name}
-                          </CTableDataCell>
-                          <CTableDataCell>
-                            {new Date(del.date_delivery).toLocaleDateString()}
-                          </CTableDataCell>
-                          <CTableDataCell>
-                            <div className="d-flex flex-column align-items-start gap-2">
-                              {(() => {
-                                const latestInvoice =
-                                  del.invoices && del.invoices.length > 0
-                                    ? del.invoices[0]
-                                    : null
-                                const status = latestInvoice
-                                  ? latestInvoice.payment_status
-                                  : 'pending'
+                    {paginatedPendingGroups.length === 0 ? (
+                      <CTableRow>
+                        <CTableDataCell colSpan={4} className="text-center text-muted py-4">
+                          No hay notas de entrega pendientes por cobrar.
+                        </CTableDataCell>
+                      </CTableRow>
+                    ) : (
+                      paginatedPendingGroups.map((group) => {
+                        const isMultiple = group.deliveries.length > 1
+                        const isExpanded = Boolean(expandedPendingGroups[group.groupKey])
+                        const singleDelivery = group.deliveries[0]
 
-                                let badgeColor = 'warning'
-                                let badgeText = 'Pendiente'
+                        return (
+                          <Fragment key={group.groupKey}>
+                            <CTableRow>
+                              <CTableDataCell>
+                                <div className="d-flex align-items-center gap-2 flex-wrap">
+                                  <strong>{getGroupStoreLabel(group.store)}</strong>
+                                  {isMultiple && (
+                                    <CBadge color="info" className="text-white">
+                                      {group.deliveries.length} pedidos
+                                    </CBadge>
+                                  )}
+                                </div>
+                                {!isMultiple && (
+                                  <div className="small text-muted mt-1">
+                                    #{singleDelivery.delivery_id} ·{' '}
+                                    {getDeliveryItemsList(singleDelivery).join(', ')}
+                                  </div>
+                                )}
+                              </CTableDataCell>
+                              <CTableDataCell>
+                                {getGroupEmployeeLabel(group.deliveries)}
+                              </CTableDataCell>
+                              <CTableDataCell>{formatDateFromKey(group.dateKey)}</CTableDataCell>
+                              <CTableDataCell>
+                                <div className="d-flex flex-column align-items-start gap-2">
+                                  <CBadge color="warning">
+                                    {isMultiple
+                                      ? `Pendiente (${group.deliveries.length})`
+                                      : 'Pendiente'}
+                                  </CBadge>
+                                  {isMultiple ? (
+                                    <CButton
+                                      color="primary"
+                                      variant="outline"
+                                      size="sm"
+                                      onClick={() => togglePendingGroup(group.groupKey)}
+                                    >
+                                      <CIcon
+                                        icon={isExpanded ? cilChevronTop : cilChevronBottom}
+                                        className="me-1"
+                                      />
+                                      {isExpanded
+                                        ? 'Ocultar pedidos'
+                                        : `Ver pedidos (${group.deliveries.length})`}
+                                    </CButton>
+                                  ) : (
+                                    <CButton
+                                      color="success"
+                                      size="sm"
+                                      className="text-white"
+                                      onClick={() => openSettleModal(singleDelivery)}
+                                    >
+                                      <CIcon icon={cilCheckCircle} className="me-1" /> Liquidar /
+                                      Cobrar
+                                    </CButton>
+                                  )}
+                                </div>
+                              </CTableDataCell>
+                            </CTableRow>
 
-                                if (status === 'paid') {
-                                  badgeColor = 'success'
-                                  badgeText = 'Pagado'
-                                } else if (status === 'returned') {
-                                  badgeColor = 'dark'
-                                  badgeText = 'Devuelto'
-                                }
-
-                                return <CBadge color={badgeColor}>{badgeText}</CBadge>
-                              })()}
-                              <CButton
-                                color={del.invoices?.length ? 'info' : 'success'}
-                                size="sm"
-                                className={del.invoices?.length ? '' : 'text-white'}
-                                onClick={() => openSettleModal(del)}
-                              >
-                                <CIcon icon={cilCheckCircle} className="me-1" />{' '}
-                                {del.invoices?.length ? 'Ver historial' : 'Liquidar / Cobrar'}
-                              </CButton>
-                            </div>
-                          </CTableDataCell>
-                        </CTableRow>
-                      )
-                    })}
+                            {isMultiple && isExpanded && (
+                              <CTableRow style={{ backgroundColor: '#f8f9fa' }}>
+                                <CTableDataCell colSpan={4} className="p-3">
+                                  <div className="border rounded bg-white p-2">
+                                    <CTable small hover responsive align="middle" className="mb-0">
+                                      <CTableHead>
+                                        <CTableRow>
+                                          <CTableHeaderCell># Nota</CTableHeaderCell>
+                                          <CTableHeaderCell>Hora</CTableHeaderCell>
+                                          <CTableHeaderCell>Empleado</CTableHeaderCell>
+                                          <CTableHeaderCell>Artículos pedidos</CTableHeaderCell>
+                                          <CTableHeaderCell>Acción</CTableHeaderCell>
+                                        </CTableRow>
+                                      </CTableHead>
+                                      <CTableBody>
+                                        {group.deliveries.map((del) => (
+                                          <CTableRow key={del.delivery_id}>
+                                            <CTableDataCell className="fw-semibold">
+                                              #{del.delivery_id}
+                                            </CTableDataCell>
+                                            <CTableDataCell>
+                                              {formatTime(del.date_delivery)}
+                                            </CTableDataCell>
+                                            <CTableDataCell>
+                                              {del.users?.first_name} {del.users?.last_name}
+                                            </CTableDataCell>
+                                            <CTableDataCell>
+                                              {getDeliveryItemsList(del).map((line, idx) => (
+                                                <div key={idx} className="small">
+                                                  {line}
+                                                </div>
+                                              ))}
+                                            </CTableDataCell>
+                                            <CTableDataCell>
+                                              <CButton
+                                                color="success"
+                                                size="sm"
+                                                className="text-white text-nowrap"
+                                                onClick={() => openSettleModal(del)}
+                                              >
+                                                <CIcon icon={cilCheckCircle} className="me-1" />{' '}
+                                                Liquidar / Cobrar
+                                              </CButton>
+                                            </CTableDataCell>
+                                          </CTableRow>
+                                        ))}
+                                      </CTableBody>
+                                    </CTable>
+                                  </div>
+                                </CTableDataCell>
+                              </CTableRow>
+                            )}
+                          </Fragment>
+                        )
+                      })
+                    )}
                   </CTableBody>
                 </CTable>
 
-                <div className="d-flex justify-content-between align-items-center mt-3">
+                <div className="d-flex justify-content-between align-items-center mt-3 flex-wrap gap-2">
                   <small className="text-muted">
-                    Mostrando {paginatedDeliveries.length} de {filteredDeliveries.length} notas
+                    Mostrando {paginatedPendingGroups.length} de {groupedPendingDeliveries.length}{' '}
+                    registros ({pendingDeliveries.length} notas pendientes)
                   </small>
                   <div className="d-flex gap-2">
                     <CButton
@@ -1117,6 +1521,497 @@ const Sales = () => {
         </CTabContent>
       </CTabs>
 
+      {/* --- MODAL HISTORIAL (VENTAS COBRADAS Y DEVUELTAS) --- */}
+      <CModal
+        visible={historyModal}
+        backdrop="static"
+        keyboard={false}
+        size="xl"
+        scrollable
+        onClose={() => setHistoryModal(false)}
+      >
+        <CModalHeader onClose={() => setHistoryModal(false)}>
+          <CModalTitle>Historial de Ventas Liquidadas</CModalTitle>
+        </CModalHeader>
+        <CModalBody>
+          <div className="d-flex gap-2 flex-wrap align-items-end mb-3">
+            <div style={{ minWidth: '240px', flex: '1 1 240px' }}>
+              <CFormInput
+                type="text"
+                label="Buscar"
+                placeholder="Código cliente, local, empleado o # nota..."
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+              />
+            </div>
+            <div style={{ width: '180px' }}>
+              <CFormInput
+                type="date"
+                label="Fecha de entrega"
+                value={historyDateFilter}
+                max={getMaxDate()}
+                onChange={(e) => setHistoryDateFilter(e.target.value)}
+              />
+            </div>
+            {(historySearch || historyDateFilter) && (
+              <CButton
+                color="secondary"
+                variant="outline"
+                onClick={() => {
+                  setHistorySearch('')
+                  setHistoryDateFilter('')
+                }}
+              >
+                Limpiar
+              </CButton>
+            )}
+          </div>
+
+          <CTable hover responsive align="middle">
+            <CTableHead>
+              <CTableRow>
+                <CTableHeaderCell>Local / Cliente</CTableHeaderCell>
+                <CTableHeaderCell>Empleado</CTableHeaderCell>
+                <CTableHeaderCell>Fecha Entrega</CTableHeaderCell>
+                <CTableHeaderCell>Resumen</CTableHeaderCell>
+                <CTableHeaderCell>Acciones</CTableHeaderCell>
+              </CTableRow>
+            </CTableHead>
+            <CTableBody>
+              {paginatedHistoryGroups.length === 0 ? (
+                <CTableRow>
+                  <CTableDataCell colSpan={5} className="text-center text-muted py-4">
+                    No hay notas liquidadas que coincidan con el filtro.
+                  </CTableDataCell>
+                </CTableRow>
+              ) : (
+                paginatedHistoryGroups.map((group) => {
+                  const isMultiple = group.deliveries.length > 1
+                  const isExpanded = Boolean(expandedHistoryGroups[group.groupKey])
+                  const singleDelivery = group.deliveries[0]
+                  const singleInvoice = getLatestInvoice(singleDelivery)
+                  const singleStatus = getStatusMeta(singleDelivery)
+
+                  const groupTotal = group.deliveries.reduce((sum, del) => {
+                    const inv = getLatestInvoice(del)
+                    return sum + (inv && inv.payment_status !== 'returned' ? Number(inv.amount_total) || 0 : 0)
+                  }, 0)
+
+                  const groupPaidCount = group.deliveries.filter(
+                    (del) => getStatusMeta(del).status === 'paid',
+                  ).length
+                  const groupReturnedCount = group.deliveries.length - groupPaidCount
+
+                  return (
+                    <Fragment key={group.groupKey}>
+                      <CTableRow>
+                        <CTableDataCell>
+                          <div className="d-flex align-items-center gap-2 flex-wrap">
+                            <strong>{getGroupStoreLabel(group.store)}</strong>
+                            {isMultiple && (
+                              <CBadge color="secondary">{group.deliveries.length} pedidos</CBadge>
+                            )}
+                          </div>
+                          {!isMultiple && (
+                            <div className="small text-muted mt-1">
+                              #{singleDelivery.delivery_id} ·{' '}
+                              {getDeliveryItemsList(singleDelivery, true).join(' | ')}
+                            </div>
+                          )}
+                        </CTableDataCell>
+                        <CTableDataCell>{getGroupEmployeeLabel(group.deliveries)}</CTableDataCell>
+                        <CTableDataCell>{formatDateFromKey(group.dateKey)}</CTableDataCell>
+                        <CTableDataCell>
+                          {isMultiple ? (
+                            <div className="small">
+                              <div className="fw-bold">Total: ${groupTotal.toFixed(2)}</div>
+                              <div className="text-muted">
+                                {groupPaidCount > 0 && `${groupPaidCount} pagada(s)`}
+                                {groupPaidCount > 0 && groupReturnedCount > 0 && ' · '}
+                                {groupReturnedCount > 0 && `${groupReturnedCount} devuelta(s)`}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="small">
+                              <div className="fw-bold">
+                                ${singleInvoice?.payment_status === 'returned'
+                                  ? '0.00'
+                                  : (Number(singleInvoice?.amount_total) || 0).toFixed(2)}
+                              </div>
+                              <div className="text-muted">
+                                {getPaymentBreakdownText(singleInvoice)}
+                              </div>
+                            </div>
+                          )}
+                        </CTableDataCell>
+                        <CTableDataCell>
+                          <div className="d-flex flex-column align-items-start gap-2">
+                            {isMultiple ? (
+                              <>
+                                <div className="d-flex gap-1 flex-wrap">
+                                  {groupPaidCount > 0 && (
+                                    <CBadge color="success">Pagado ({groupPaidCount})</CBadge>
+                                  )}
+                                  {groupReturnedCount > 0 && (
+                                    <CBadge color="dark">Devuelto ({groupReturnedCount})</CBadge>
+                                  )}
+                                </div>
+                                <CButton
+                                  color="info"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => toggleHistoryGroup(group.groupKey)}
+                                >
+                                  <CIcon
+                                    icon={isExpanded ? cilChevronTop : cilChevronBottom}
+                                    className="me-1"
+                                  />
+                                  {isExpanded
+                                    ? 'Ocultar pedidos'
+                                    : `Ver pedidos (${group.deliveries.length})`}
+                                </CButton>
+                              </>
+                            ) : (
+                              <>
+                                <CBadge color={singleStatus.color}>{singleStatus.label}</CBadge>
+                                <CButton
+                                  color="info"
+                                  size="sm"
+                                  className="text-white"
+                                  onClick={() => openSettleModal(singleDelivery, true)}
+                                >
+                                  <CIcon icon={cilCheckCircle} className="me-1" /> Ver historial
+                                </CButton>
+                              </>
+                            )}
+                          </div>
+                        </CTableDataCell>
+                      </CTableRow>
+
+                      {isMultiple && isExpanded && (
+                        <CTableRow style={{ backgroundColor: '#f8f9fa' }}>
+                          <CTableDataCell colSpan={5} className="p-3">
+                            <div className="border rounded bg-white p-2">
+                              <CTable small hover responsive align="middle" className="mb-0">
+                                <CTableHead>
+                                  <CTableRow>
+                                    <CTableHeaderCell># Nota</CTableHeaderCell>
+                                    <CTableHeaderCell>Hora</CTableHeaderCell>
+                                    <CTableHeaderCell>Artículos</CTableHeaderCell>
+                                    <CTableHeaderCell>Estado / Pago</CTableHeaderCell>
+                                    <CTableHeaderCell>Total</CTableHeaderCell>
+                                    <CTableHeaderCell>Acción</CTableHeaderCell>
+                                  </CTableRow>
+                                </CTableHead>
+                                <CTableBody>
+                                  {group.deliveries.map((del) => {
+                                    const inv = getLatestInvoice(del)
+                                    const statusMeta = getStatusMeta(del)
+
+                                    return (
+                                      <CTableRow key={del.delivery_id}>
+                                        <CTableDataCell className="fw-semibold">
+                                          #{del.delivery_id}
+                                        </CTableDataCell>
+                                        <CTableDataCell>
+                                          {formatTime(del.date_delivery)}
+                                        </CTableDataCell>
+                                        <CTableDataCell>
+                                          {getDeliveryItemsList(del, true).map((line, idx) => (
+                                            <div key={idx} className="small">
+                                              {line}
+                                            </div>
+                                          ))}
+                                        </CTableDataCell>
+                                        <CTableDataCell>
+                                          <CBadge color={statusMeta.color} className="me-1">
+                                            {statusMeta.label}
+                                          </CBadge>
+                                          <div className="small text-muted mt-1">
+                                            {getPaymentBreakdownText(inv)}
+                                          </div>
+                                        </CTableDataCell>
+                                        <CTableDataCell className="fw-semibold">
+                                          $
+                                          {inv?.payment_status === 'returned'
+                                            ? '0.00'
+                                            : (Number(inv?.amount_total) || 0).toFixed(2)}
+                                        </CTableDataCell>
+                                        <CTableDataCell>
+                                          <CButton
+                                            color="info"
+                                            size="sm"
+                                            className="text-white text-nowrap"
+                                            onClick={() => openSettleModal(del, true)}
+                                          >
+                                            <CIcon icon={cilCheckCircle} className="me-1" /> Ver
+                                            historial
+                                          </CButton>
+                                        </CTableDataCell>
+                                      </CTableRow>
+                                    )
+                                  })}
+                                </CTableBody>
+                              </CTable>
+                            </div>
+                          </CTableDataCell>
+                        </CTableRow>
+                      )}
+                    </Fragment>
+                  )
+                })
+              )}
+            </CTableBody>
+          </CTable>
+
+          <div className="d-flex justify-content-between align-items-center mt-3 flex-wrap gap-2">
+            <small className="text-muted">
+              Mostrando {paginatedHistoryGroups.length} de {groupedHistoryDeliveries.length}{' '}
+              registros ({filteredSettledDeliveries.length} notas liquidadas)
+            </small>
+            <div className="d-flex gap-2">
+              <CButton
+                size="sm"
+                color="secondary"
+                variant="outline"
+                onClick={() => setHistoryPage((page) => Math.max(1, page - 1))}
+                disabled={historyPage === 1}
+              >
+                Anterior
+              </CButton>
+              {Array.from({ length: historyTotalPages }, (_, index) => index + 1).map((page) => (
+                <CButton
+                  key={page}
+                  size="sm"
+                  color={page === historyPage ? 'primary' : 'light'}
+                  onClick={() => setHistoryPage(page)}
+                >
+                  {page}
+                </CButton>
+              ))}
+              <CButton
+                size="sm"
+                color="secondary"
+                variant="outline"
+                onClick={() => setHistoryPage((page) => Math.min(historyTotalPages, page + 1))}
+                disabled={historyPage === historyTotalPages}
+              >
+                Siguiente
+              </CButton>
+            </div>
+          </div>
+        </CModalBody>
+        <CModalFooter>
+          <CButton color="secondary" onClick={() => setHistoryModal(false)}>
+            Cerrar
+          </CButton>
+        </CModalFooter>
+      </CModal>
+
+      {/* --- MODAL REPORTE DIARIO (CON FILTRO DE FECHA Y TODAS LAS VENTAS) --- */}
+      <CModal
+        visible={dailyReportModal}
+        backdrop="static"
+        keyboard={false}
+        size="xl"
+        scrollable
+        onClose={() => setDailyReportModal(false)}
+      >
+        <CModalHeader onClose={() => setDailyReportModal(false)}>
+          <CModalTitle>Reporte Diario de Ventas y Gastos</CModalTitle>
+        </CModalHeader>
+        <CModalBody>
+          <div className="d-flex justify-content-between align-items-end flex-wrap gap-2 mb-3">
+            <div className="d-flex align-items-end gap-2 flex-wrap">
+              <div style={{ width: '190px' }}>
+                <CFormInput
+                  type="date"
+                  label="Fecha del reporte"
+                  value={dailyReportDate}
+                  max={getMaxDate()}
+                  onChange={(e) => setDailyReportDate(e.target.value)}
+                />
+              </div>
+              <CButton
+                color="secondary"
+                variant="outline"
+                onClick={() => setDailyReportDate(getMaxDate())}
+              >
+                Hoy
+              </CButton>
+              <CButton
+                color="secondary"
+                variant="outline"
+                onClick={() => setDailyReportDate(getDateKeyWithOffset(-1))}
+              >
+                Ayer
+              </CButton>
+            </div>
+
+            <CButton
+              color="info"
+              className="text-white"
+              disabled={!dailyReportDate}
+              onClick={() => downloadReportPDF('daily', dailyReportDate)}
+            >
+              <CIcon icon={cilCloudDownload} className="me-1" />
+              Descargar PDF
+            </CButton>
+          </div>
+
+          {/* Resumen rápido del día */}
+          <div className="row g-2 mb-3">
+            <div className="col-6 col-md-2">
+              <div className="border rounded p-2 text-center bg-light">
+                <div className="small text-muted">Pagadas</div>
+                <div className="fw-bold text-success fs-5">{dailyReportStats.paid}</div>
+              </div>
+            </div>
+            <div className="col-6 col-md-2">
+              <div className="border rounded p-2 text-center bg-light">
+                <div className="small text-muted">Pendientes</div>
+                <div className="fw-bold text-warning fs-5">{dailyReportStats.pending}</div>
+              </div>
+            </div>
+            <div className="col-6 col-md-2">
+              <div className="border rounded p-2 text-center bg-light">
+                <div className="small text-muted">Devueltas</div>
+                <div className="fw-bold text-dark fs-5">{dailyReportStats.returned}</div>
+              </div>
+            </div>
+            <div className="col-6 col-md-2">
+              <div className="border rounded p-2 text-center bg-light">
+                <div className="small text-muted">Ingresos</div>
+                <div className="fw-bold text-primary fs-6">
+                  ${dailyReportStats.totalSales.toFixed(2)}
+                </div>
+                <div className="text-muted" style={{ fontSize: '0.72rem' }}>
+                  Efec: ${dailyReportStats.totalCash.toFixed(2)} | Transf: $
+                  {dailyReportStats.totalTransfer.toFixed(2)}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-md-2">
+              <div className="border rounded p-2 text-center bg-light">
+                <div className="small text-muted">Gastos</div>
+                <div className="fw-bold text-danger fs-5">
+                  ${dailyReportStats.totalExpenses.toFixed(2)}
+                </div>
+              </div>
+            </div>
+            <div className="col-6 col-md-2">
+              <div className="border rounded p-2 text-center bg-light">
+                <div className="small text-muted">Total Neto</div>
+                <div className="fw-bold fs-5">${dailyReportStats.netBalance.toFixed(2)}</div>
+              </div>
+            </div>
+          </div>
+
+          <h6 className="fw-bold mb-2">
+            Notas de entrega del {formatDateFromKey(dailyReportDate)} (todas)
+          </h6>
+          <CTable bordered hover responsive align="middle" className="mb-3">
+            <CTableHead>
+              <CTableRow>
+                <CTableHeaderCell># Nota</CTableHeaderCell>
+                <CTableHeaderCell>Hora</CTableHeaderCell>
+                <CTableHeaderCell>Local / Cliente</CTableHeaderCell>
+                <CTableHeaderCell>Empleado</CTableHeaderCell>
+                <CTableHeaderCell>Artículos</CTableHeaderCell>
+                <CTableHeaderCell>Estado</CTableHeaderCell>
+                <CTableHeaderCell>Método / Desglose</CTableHeaderCell>
+                <CTableHeaderCell>Total</CTableHeaderCell>
+              </CTableRow>
+            </CTableHead>
+            <CTableBody>
+              {dailyReportStats.dayDeliveries.length === 0 ? (
+                <CTableRow>
+                  <CTableDataCell colSpan={8} className="text-center text-muted py-3">
+                    No se registraron notas de entrega en esta fecha.
+                  </CTableDataCell>
+                </CTableRow>
+              ) : (
+                dailyReportStats.dayDeliveries.map((del) => {
+                  const inv = getLatestInvoice(del)
+                  const statusMeta = getStatusMeta(del)
+                  const settled = Boolean(inv)
+
+                  return (
+                    <CTableRow key={del.delivery_id}>
+                      <CTableDataCell className="fw-semibold">#{del.delivery_id}</CTableDataCell>
+                      <CTableDataCell>{formatTime(del.date_delivery)}</CTableDataCell>
+                      <CTableDataCell>{getGroupStoreLabel(del.stores)}</CTableDataCell>
+                      <CTableDataCell>
+                        {del.users?.first_name} {del.users?.last_name}
+                      </CTableDataCell>
+                      <CTableDataCell>
+                        {getDeliveryItemsList(del, settled).map((line, idx) => (
+                          <div key={idx} className="small">
+                            {line}
+                          </div>
+                        ))}
+                      </CTableDataCell>
+                      <CTableDataCell>
+                        <CBadge color={statusMeta.color}>{statusMeta.label}</CBadge>
+                      </CTableDataCell>
+                      <CTableDataCell className="small">
+                        {getPaymentBreakdownText(inv)}
+                      </CTableDataCell>
+                      <CTableDataCell className="fw-semibold">
+                        {!inv
+                          ? '-'
+                          : inv.payment_status === 'returned'
+                          ? '$0.00'
+                          : `$${(Number(inv.amount_total) || 0).toFixed(2)}`}
+                      </CTableDataCell>
+                    </CTableRow>
+                  )
+                })
+              )}
+            </CTableBody>
+          </CTable>
+
+          <h6 className="fw-bold mb-2">Gastos del {formatDateFromKey(dailyReportDate)}</h6>
+          <CTable bordered hover responsive align="middle" className="mb-0">
+            <CTableHead>
+              <CTableRow>
+                <CTableHeaderCell>Hora</CTableHeaderCell>
+                <CTableHeaderCell>Registrado por</CTableHeaderCell>
+                <CTableHeaderCell>Descripción</CTableHeaderCell>
+                <CTableHeaderCell>Monto</CTableHeaderCell>
+              </CTableRow>
+            </CTableHead>
+            <CTableBody>
+              {dailyReportStats.dayExpenses.length === 0 ? (
+                <CTableRow>
+                  <CTableDataCell colSpan={4} className="text-center text-muted py-3">
+                    No se registraron gastos en esta fecha.
+                  </CTableDataCell>
+                </CTableRow>
+              ) : (
+                dailyReportStats.dayExpenses.map((exp) => (
+                  <CTableRow key={exp.expense_id}>
+                    <CTableDataCell>{formatTime(exp.expense_date)}</CTableDataCell>
+                    <CTableDataCell>
+                      {exp.users?.first_name} {exp.users?.last_name}
+                    </CTableDataCell>
+                    <CTableDataCell>{exp.description}</CTableDataCell>
+                    <CTableDataCell className="fw-bold text-danger">
+                      ${(Number(exp.amount) || 0).toFixed(2)}
+                    </CTableDataCell>
+                  </CTableRow>
+                ))
+              )}
+            </CTableBody>
+          </CTable>
+        </CModalBody>
+        <CModalFooter>
+          <CButton color="secondary" onClick={() => setDailyReportModal(false)}>
+            Cerrar
+          </CButton>
+        </CModalFooter>
+      </CModal>
+
       {/* --- MODAL CREAR NOTA DE ENTREGA --- */}
       <CModal
         visible={addDeliveryModal}
@@ -1164,7 +2059,9 @@ const Sales = () => {
                   if (deliveryErrors.id_store) setDeliveryErrors({ ...deliveryErrors, id_store: '' })
                 }}
               />
-              {deliveryErrors.id_store && <div className="text-danger small mt-1">{deliveryErrors.id_store}</div>}
+              {deliveryErrors.id_store && (
+                <div className="text-danger small mt-1">{deliveryErrors.id_store}</div>
+              )}
 
               {searchClientCode && !newDeliveryStore && (
                 <CListGroup
@@ -1310,8 +2207,14 @@ const Sales = () => {
                     <CIcon icon={cilTrash} className="text-white" />
                   </CButton>
                 </div>
-                {deliveryErrors[`items.${index}.bag_id`] && <div className="text-danger small">{deliveryErrors[`items.${index}.bag_id`]}</div>}
-                {deliveryErrors[`items.${index}.quantity`] && <div className="text-danger small">{deliveryErrors[`items.${index}.quantity`]}</div>}
+                {deliveryErrors[`items.${index}.bag_id`] && (
+                  <div className="text-danger small">{deliveryErrors[`items.${index}.bag_id`]}</div>
+                )}
+                {deliveryErrors[`items.${index}.quantity`] && (
+                  <div className="text-danger small">
+                    {deliveryErrors[`items.${index}.quantity`]}
+                  </div>
+                )}
               </div>
             ))}
             <CButton
@@ -1346,35 +2249,37 @@ const Sales = () => {
         </CModalFooter>
       </CModal>
 
-      {/* --- MODAL LIQUIDACIÓN (Settlement) --- */}
+      {/* --- MODAL LIQUIDACIÓN / VER HISTORIAL --- */}
       <CModal
         visible={settleModal}
         backdrop="static"
         keyboard={false}
-        onClose={() => {
-          setSettleModal(false)
-          setSettlementErrors({})
-        }}
+        onClose={closeSettleModal}
         size="lg"
       >
-        <CModalHeader onClose={() => {
-          setSettleModal(false)
-          setSettlementErrors({})
-        }} className="bg-success text-white">
-          <CModalTitle>Liquidar Nota de Entrega</CModalTitle>
+        <CModalHeader onClose={closeSettleModal} className="bg-success text-white">
+          <CModalTitle>
+            {invoiceHistory.length > 0 ? 'Historial de Liquidación' : 'Liquidar Nota de Entrega'}
+          </CModalTitle>
         </CModalHeader>
         <CModalBody>
           {selectedDelivery && (
             <div>
               <p className="text-muted">
-                Procesando liquidación para entrega #{selectedDelivery.delivery_id}
+                {invoiceHistory.length > 0
+                  ? `Consultando historial de la entrega #${selectedDelivery.delivery_id}`
+                  : `Procesando liquidación para entrega #${selectedDelivery.delivery_id}`}
               </p>
 
               {invoiceHistory.length > 0 && (
                 <div className="mb-4 border rounded p-3 bg-light">
                   <div className="d-flex justify-content-between align-items-center mb-2">
                     <h6 className="fw-bold mb-0">Historial de facturación</h6>
-                    <CBadge color="success">Pagada</CBadge>
+                    <CBadge
+                      color={invoiceHistory[0].payment_status === 'returned' ? 'dark' : 'success'}
+                    >
+                      {invoiceHistory[0].payment_status === 'returned' ? 'Devuelta' : 'Pagada'}
+                    </CBadge>
                   </div>
                   {invoiceHistory.map((invoice) => (
                     <div key={invoice.id_invoices} className="border rounded p-2 mb-2 bg-white">
@@ -1434,7 +2339,7 @@ const Sales = () => {
 
               {invoiceHistory.length > 0 ? (
                 <div className="border rounded p-3 bg-light">
-                  <p className="mb-2 text-muted">
+                  <p className="mb-0 text-muted">
                     Esta entrega ya fue liquidada y su historial se muestra solo para consulta.
                   </p>
                 </div>
@@ -1494,7 +2399,7 @@ const Sales = () => {
                       ))}
                     </CTableBody>
                   </CTable>
-                  
+
                   {Object.keys(settlementErrors).length > 0 && (
                     <div className="text-danger small text-center mb-3">
                       * Las cantidades de algunos bolsos son incorrectas o están en blanco.
@@ -1569,23 +2474,18 @@ const Sales = () => {
               )}
 
               <div className="mt-4 d-flex justify-content-end gap-2">
-                <CButton
-                  color="success"
-                  className="text-white"
-                  onClick={handleConfirmSettlement}
-                  disabled={isUploading || invoiceHistory.length > 0}
-                >
-                  {isUploading
-                    ? 'Facturando...'
-                    : invoiceHistory.length > 0
-                    ? 'Entrega ya liquidada'
-                    : 'Confirmar Liquidación'}
-                </CButton>
-                <CButton color="secondary" onClick={() => {
-                  setSettleModal(false)
-                  setSettlementErrors({})
-                }}>
-                  Cancelar
+                {invoiceHistory.length === 0 && (
+                  <CButton
+                    color="success"
+                    className="text-white"
+                    onClick={handleConfirmSettlement}
+                    disabled={isUploading}
+                  >
+                    {isUploading ? 'Facturando...' : 'Confirmar Liquidación'}
+                  </CButton>
+                )}
+                <CButton color="secondary" onClick={closeSettleModal}>
+                  {invoiceHistory.length > 0 ? 'Cerrar' : 'Cancelar'}
                 </CButton>
               </div>
             </div>
@@ -1594,7 +2494,12 @@ const Sales = () => {
       </CModal>
 
       {/* --- MODAL DETALLE DE GASTO --- */}
-      <CModal visible={viewModal} backdrop="static" keyboard={false} onClose={() => setViewModal(false)}>
+      <CModal
+        visible={viewModal}
+        backdrop="static"
+        keyboard={false}
+        onClose={() => setViewModal(false)}
+      >
         <CModalHeader onClose={() => setViewModal(false)}>
           <CModalTitle>Detalle del gasto</CModalTitle>
         </CModalHeader>
@@ -1626,14 +2531,21 @@ const Sales = () => {
       </CModal>
 
       {/* --- MODAL REGISTRAR GASTO --- */}
-      <CModal visible={expenseModal} backdrop="static" keyboard={false} onClose={() => {
-        setExpenseModal(false)
-        setExpenseErrors({})
-      }}>
-        <CModalHeader onClose={() => {
+      <CModal
+        visible={expenseModal}
+        backdrop="static"
+        keyboard={false}
+        onClose={() => {
           setExpenseModal(false)
           setExpenseErrors({})
-        }}>
+        }}
+      >
+        <CModalHeader
+          onClose={() => {
+            setExpenseModal(false)
+            setExpenseErrors({})
+          }}
+        >
           <CModalTitle>Registrar Gasto Administrativo / Extra</CModalTitle>
         </CModalHeader>
         <CModalBody>
@@ -1651,7 +2563,9 @@ const Sales = () => {
               }}
               className="mb-2"
             />
-            {expenseErrors.amount && <div className="text-danger small mb-2">{expenseErrors.amount}</div>}
+            {expenseErrors.amount && (
+              <div className="text-danger small mb-2">{expenseErrors.amount}</div>
+            )}
 
             <CFormInput
               label="Descripción (Ej: Gasolina, estacionamiento)"
@@ -1659,21 +2573,27 @@ const Sales = () => {
               invalid={Boolean(expenseErrors.description)}
               onChange={(e) => {
                 setNewExpense({ ...newExpense, description: e.target.value })
-                if (expenseErrors.description) setExpenseErrors({ ...expenseErrors, description: '' })
+                if (expenseErrors.description)
+                  setExpenseErrors({ ...expenseErrors, description: '' })
               }}
               className="mb-2"
             />
-            {expenseErrors.description && <div className="text-danger small mb-2">{expenseErrors.description}</div>}
+            {expenseErrors.description && (
+              <div className="text-danger small mb-2">{expenseErrors.description}</div>
+            )}
           </CForm>
         </CModalBody>
         <CModalFooter>
           <CButton color="warning" className="text-white" onClick={handleSaveExpense}>
             Guardar Gasto
           </CButton>
-          <CButton color="secondary" onClick={() => {
-            setExpenseModal(false)
-            setExpenseErrors({})
-          }}>
+          <CButton
+            color="secondary"
+            onClick={() => {
+              setExpenseModal(false)
+              setExpenseErrors({})
+            }}
+          >
             Cancelar
           </CButton>
         </CModalFooter>
