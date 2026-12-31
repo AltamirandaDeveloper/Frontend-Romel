@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../../config/supabaseClient'
 import {
   CRow,
@@ -15,10 +15,609 @@ import {
   CBadge,
   CButton,
   CFormSelect,
+  CPagination,
+  CPaginationItem,
 } from '@coreui/react'
 import CIcon from '@coreui/icons-react'
 import { cilMoney, cilLayers, cilCart, cilCloudDownload, cilStar } from '@coreui/icons'
 import AlertMessage from '../../components/ui/AlertMessage'
+
+const PAGE_SIZE = 5
+
+const MONTH_NAMES = [
+  '',
+  'Enero',
+  'Febrero',
+  'Marzo',
+  'Abril',
+  'Mayo',
+  'Junio',
+  'Julio',
+  'Agosto',
+  'Septiembre',
+  'Octubre',
+  'Noviembre',
+  'Diciembre',
+]
+
+const XLSX_COLORS = {
+  blue: 'FF2F5597',
+  blueLight: 'FFDCE6F5',
+  green: 'FF1E9E3F',
+  greenLight: 'FFDDF3E3',
+  orange: 'FFED7D31',
+  orangeLight: 'FFFCE4D6',
+  gray: 'FFF5F6F8',
+  total: 'FFFFF2CC',
+  white: 'FFFFFFFF',
+  border: 'FFBFBFBF',
+}
+
+const CURRENCY_FORMAT = '"COP" #,##0.00'
+const INTEGER_FORMAT = '#,##0'
+
+// ---------------------------------------------------------------------------
+// Generador de archivos .xlsx sin dependencias externas
+// ---------------------------------------------------------------------------
+
+const escapeXml = (value) =>
+  String(value === null || value === undefined ? '' : value)
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+
+const getColumnLetter = (index) => {
+  let n = index + 1
+  let letters = ''
+  while (n > 0) {
+    const rem = (n - 1) % 26
+    letters = String.fromCharCode(65 + rem) + letters
+    n = Math.floor((n - 1) / 26)
+  }
+  return letters
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    }
+    table[n] = c >>> 0
+  }
+  return table
+})()
+
+const crc32 = (bytes) => {
+  let crc = 0xffffffff
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+// ZIP sin compresión (suficiente para un .xlsx)
+const createZip = (files) => {
+  const encoder = new TextEncoder()
+  const localParts = []
+  const centralParts = []
+  let offset = 0
+
+  files.forEach(({ name, content }) => {
+    const nameBytes = encoder.encode(name)
+    const data = encoder.encode(content)
+    const crc = crc32(data)
+
+    const local = new DataView(new ArrayBuffer(30))
+    local.setUint32(0, 0x04034b50, true)
+    local.setUint16(4, 20, true)
+    local.setUint16(6, 0x0800, true)
+    local.setUint16(8, 0, true)
+    local.setUint16(10, 0, true)
+    local.setUint16(12, 0x21, true)
+    local.setUint32(14, crc, true)
+    local.setUint32(18, data.length, true)
+    local.setUint32(22, data.length, true)
+    local.setUint16(26, nameBytes.length, true)
+    local.setUint16(28, 0, true)
+
+    const central = new DataView(new ArrayBuffer(46))
+    central.setUint32(0, 0x02014b50, true)
+    central.setUint16(4, 20, true)
+    central.setUint16(6, 20, true)
+    central.setUint16(8, 0x0800, true)
+    central.setUint16(10, 0, true)
+    central.setUint16(12, 0, true)
+    central.setUint16(14, 0x21, true)
+    central.setUint32(16, crc, true)
+    central.setUint32(20, data.length, true)
+    central.setUint32(24, data.length, true)
+    central.setUint16(28, nameBytes.length, true)
+    central.setUint16(30, 0, true)
+    central.setUint16(32, 0, true)
+    central.setUint16(34, 0, true)
+    central.setUint16(36, 0, true)
+    central.setUint32(38, 0, true)
+    central.setUint32(42, offset, true)
+
+    localParts.push(new Uint8Array(local.buffer), nameBytes, data)
+    centralParts.push(new Uint8Array(central.buffer), nameBytes)
+    offset += 30 + nameBytes.length + data.length
+  })
+
+  const centralSize = centralParts.reduce((acc, part) => acc + part.length, 0)
+  const end = new DataView(new ArrayBuffer(22))
+  end.setUint32(0, 0x06054b50, true)
+  end.setUint16(4, 0, true)
+  end.setUint16(6, 0, true)
+  end.setUint16(8, files.length, true)
+  end.setUint16(10, files.length, true)
+  end.setUint32(12, centralSize, true)
+  end.setUint32(16, offset, true)
+  end.setUint16(20, 0, true)
+
+  const parts = [...localParts, ...centralParts, new Uint8Array(end.buffer)]
+  const total = parts.reduce((acc, part) => acc + part.length, 0)
+  const result = new Uint8Array(total)
+  let position = 0
+  parts.forEach((part) => {
+    result.set(part, position)
+    position += part.length
+  })
+  return result
+}
+
+// Registro de estilos: cada combinación distinta de estilo recibe un índice
+const createStyleRegistry = () => {
+  const fonts = ['<font><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/></font>']
+  const fills = [
+    '<fill><patternFill patternType="none"/></fill>',
+    '<fill><patternFill patternType="gray125"/></fill>',
+  ]
+  const borders = ['<border><left/><right/><top/><bottom/><diagonal/></border>']
+  const numFmts = []
+  const xfs = ['<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>']
+  const cache = {}
+
+  const indexOf = (list, xml) => {
+    const found = list.indexOf(xml)
+    if (found !== -1) return found
+    list.push(xml)
+    return list.length - 1
+  }
+
+  const side = (name, style, color) =>
+    `<${name} style="${style}"><color rgb="${color}"/></${name}>`
+
+  const getStyleIndex = (style) => {
+    if (!style) return 0
+    const key = JSON.stringify(style)
+    if (cache[key] !== undefined) return cache[key]
+
+    const fontXml = `<font>${style.bold ? '<b/>' : ''}${style.italic ? '<i/>' : ''}<sz val="${
+      style.size || 11
+    }"/><color rgb="${style.color || 'FF000000'}"/><name val="Calibri"/></font>`
+    const fontId = indexOf(fonts, fontXml)
+
+    const fillId = style.fill
+      ? indexOf(
+          fills,
+          `<fill><patternFill patternType="solid"><fgColor rgb="${style.fill}"/><bgColor indexed="64"/></patternFill></fill>`,
+        )
+      : 0
+
+    let borderId = 0
+    if (style.border) {
+      const thinColor = XLSX_COLORS.border
+      const topStyle = style.border === 'total' ? 'medium' : 'thin'
+      const topColor = style.border === 'total' ? XLSX_COLORS.green : thinColor
+      borderId = indexOf(
+        borders,
+        `<border>${side('left', 'thin', thinColor)}${side('right', 'thin', thinColor)}${side(
+          'top',
+          topStyle,
+          topColor,
+        )}${side('bottom', 'thin', thinColor)}<diagonal/></border>`,
+      )
+    }
+
+    let numFmtId = 0
+    if (style.numFmt) {
+      const fmtXml = `<numFmt numFmtId="@@" formatCode="${escapeXml(style.numFmt)}"/>`
+      const fmtIndex = indexOf(numFmts, fmtXml)
+      numFmtId = 164 + fmtIndex
+    }
+
+    const alignment = `<alignment horizontal="${style.halign || 'general'}" vertical="${
+      style.valign || 'center'
+    }"${style.wrap ? ' wrapText="1"' : ''}${style.indent ? ` indent="${style.indent}"` : ''}/>`
+
+    xfs.push(
+      `<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="${borderId}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">${alignment}</xf>`,
+    )
+    cache[key] = xfs.length - 1
+    return cache[key]
+  }
+
+  const toXml = () => {
+    const numFmtsXml = numFmts.length
+      ? `<numFmts count="${numFmts.length}">${numFmts
+          .map((xml, i) => xml.replace('@@', String(164 + i)))
+          .join('')}</numFmts>`
+      : ''
+    return (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      numFmtsXml +
+      `<fonts count="${fonts.length}">${fonts.join('')}</fonts>` +
+      `<fills count="${fills.length}">${fills.join('')}</fills>` +
+      `<borders count="${borders.length}">${borders.join('')}</borders>` +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      `<cellXfs count="${xfs.length}">${xfs.join('')}</cellXfs>` +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+      '</styleSheet>'
+    )
+  }
+
+  return { getStyleIndex, toXml }
+}
+
+// spec = { sheetName, columnWidths, rows: [{ height, cells: [{ v, s }] }], merges, freezeRows }
+const buildXlsxBytes = (spec) => {
+  const styles = createStyleRegistry()
+
+  const rowsXml = spec.rows
+    .map((row, rowIndex) => {
+      const rowNumber = rowIndex + 1
+      const cellsXml = (row.cells || [])
+        .map((cell, colIndex) => {
+          if (!cell) return ''
+          const ref = `${getColumnLetter(colIndex)}${rowNumber}`
+          const styleIndex = styles.getStyleIndex(cell.s)
+          const value = cell.v
+          if (value === null || value === undefined || value === '') {
+            return `<c r="${ref}" s="${styleIndex}"/>`
+          }
+          if (typeof value === 'number' && Number.isFinite(value)) {
+            return `<c r="${ref}" s="${styleIndex}"><v>${value}</v></c>`
+          }
+          return `<c r="${ref}" s="${styleIndex}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(
+            value,
+          )}</t></is></c>`
+        })
+        .join('')
+      const heightAttr = row.height ? ` ht="${row.height}" customHeight="1"` : ''
+      return `<row r="${rowNumber}"${heightAttr}>${cellsXml}</row>`
+    })
+    .join('')
+
+  const colsXml = (spec.columnWidths || []).length
+    ? `<cols>${spec.columnWidths
+        .map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`)
+        .join('')}</cols>`
+    : ''
+
+  const paneXml = spec.freezeRows
+    ? `<pane ySplit="${spec.freezeRows}" topLeftCell="A${
+        spec.freezeRows + 1
+      }" activePane="bottomLeft" state="frozen"/>`
+    : ''
+
+  const mergesXml = (spec.merges || []).length
+    ? `<mergeCells count="${spec.merges.length}">${spec.merges
+        .map((ref) => `<mergeCell ref="${ref}"/>`)
+        .join('')}</mergeCells>`
+    : ''
+
+  const sheetXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    `<sheetViews><sheetView showGridLines="0" workbookViewId="0">${paneXml}</sheetView></sheetViews>` +
+    '<sheetFormatPr defaultRowHeight="15"/>' +
+    colsXml +
+    `<sheetData>${rowsXml}</sheetData>` +
+    mergesXml +
+    '</worksheet>'
+
+  const safeSheetName = escapeXml(
+    String(spec.sheetName || 'Hoja1')
+      .replace(/[:\\/?*[\]]/g, ' ')
+      .slice(0, 31),
+  )
+
+  return createZip([
+    {
+      name: '[Content_Types].xml',
+      content:
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+        '</Types>',
+    },
+    {
+      name: '_rels/.rels',
+      content:
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+        '</Relationships>',
+    },
+    {
+      name: 'xl/workbook.xml',
+      content:
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        `<sheets><sheet name="${safeSheetName}" sheetId="1" r:id="rId1"/></sheets>` +
+        '</workbook>',
+    },
+    {
+      name: 'xl/_rels/workbook.xml.rels',
+      content:
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+        '</Relationships>',
+    },
+    { name: 'xl/styles.xml', content: styles.toXml() },
+    { name: 'xl/worksheets/sheet1.xml', content: sheetXml },
+  ])
+}
+
+const downloadXlsx = (spec, fileName) => {
+  const bytes = buildXlsxBytes(spec)
+  const blob = new Blob([bytes], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.setAttribute('download', fileName)
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}
+
+// Hoja "Estadísticas generales": título + 3 tablas independientes
+const buildGeneralSheetSpec = ({ title, sales, cash, transfer, metrics, bestSellingBag }) => {
+  const rows = []
+  const merges = []
+
+  const titleStyle = {
+    bold: true,
+    size: 16,
+    color: XLSX_COLORS.white,
+    fill: XLSX_COLORS.blue,
+    halign: 'center',
+  }
+  rows.push({ height: 30, cells: [{ v: title, s: titleStyle }, { v: '', s: titleStyle }] })
+  merges.push('A1:B1')
+
+  const addSection = (sectionTitle, color, lightColor, data) => {
+    rows.push({ cells: [] })
+
+    const sectionStyle = {
+      bold: true,
+      size: 12,
+      color: XLSX_COLORS.white,
+      fill: color,
+      halign: 'left',
+      indent: 1,
+    }
+    rows.push({
+      height: 22,
+      cells: [
+        { v: sectionTitle, s: sectionStyle },
+        { v: '', s: sectionStyle },
+      ],
+    })
+    merges.push(`A${rows.length}:B${rows.length}`)
+
+    const headLeft = { bold: true, fill: lightColor, border: 'thin', halign: 'left' }
+    const headRight = { ...headLeft, halign: 'right' }
+    rows.push({ cells: [{ v: 'Métrica', s: headLeft }, { v: 'Valor', s: headRight }] })
+
+    data.forEach(([label, value, format], idx) => {
+      const base = { border: 'thin', fill: idx % 2 === 1 ? XLSX_COLORS.gray : undefined }
+      rows.push({
+        cells: [
+          { v: label, s: { ...base, halign: 'left' } },
+          { v: value, s: { ...base, halign: 'right', numFmt: format } },
+        ],
+      })
+    })
+  }
+
+  addSection('Facturación', XLSX_COLORS.blue, XLSX_COLORS.blueLight, [
+    ['Facturación Total', sales, CURRENCY_FORMAT],
+    ['Facturación Efectivo', cash, CURRENCY_FORMAT],
+    ['Facturación Transferencia', transfer, CURRENCY_FORMAT],
+  ])
+  addSection('Inventario y Entregas', XLSX_COLORS.green, XLSX_COLORS.greenLight, [
+    ['Notas de Entrega Activas', metrics.activeDeliveriesCount, INTEGER_FORMAT],
+    ['Total Stock Almacén', metrics.totalWarehouseStock, INTEGER_FORMAT],
+    ['Total Stock Consignado', metrics.totalConsignedStock, INTEGER_FORMAT],
+    ['Clientes Totales', metrics.totalStoresCount, INTEGER_FORMAT],
+  ])
+  addSection('Bolso Más Vendido', XLSX_COLORS.orange, XLSX_COLORS.orangeLight, [
+    ['Modelo', bestSellingBag.name, undefined],
+    ['Cantidad Vendida', bestSellingBag.qty, INTEGER_FORMAT],
+  ])
+
+  return { sheetName: 'Estadísticas', columnWidths: [38, 30], rows, merges }
+}
+
+// Hoja "Línea CA / Carla": título + una tabla con totales
+const buildCASheetSpec = ({ periodLabel, caStats }) => {
+  const rows = []
+  const merges = []
+  const colCount = 7
+  const fillRow = (cell) => Array.from({ length: colCount }, (_, i) => (i === 0 ? cell : { ...cell, v: '' }))
+
+  const titleStyle = {
+    bold: true,
+    size: 16,
+    color: XLSX_COLORS.white,
+    fill: XLSX_COLORS.green,
+    halign: 'center',
+  }
+  rows.push({ height: 30, cells: fillRow({ v: 'Desglose Línea Especial (CA / Carla)', s: titleStyle }) })
+  merges.push('A1:G1')
+
+  rows.push({
+    cells: fillRow({
+      v: `Periodo: ${periodLabel}`,
+      s: { italic: true, color: 'FF595959', halign: 'center' },
+    }),
+  })
+  merges.push('A2:G2')
+
+  rows.push({ cells: [] })
+
+  const headerBase = {
+    bold: true,
+    color: XLSX_COLORS.white,
+    fill: XLSX_COLORS.green,
+    border: 'thin',
+    wrap: true,
+  }
+  const headers = [
+    'Modelo',
+    'Código de Barras',
+    'Stock Actual',
+    'Unidades Vendidas',
+    'Inversión Actual (COP)',
+    'Ganancia Proyectada (COP)',
+    'Ganancia Realizada (COP)',
+  ]
+  rows.push({
+    height: 24,
+    cells: headers.map((h, i) => ({
+      v: h,
+      s: { ...headerBase, halign: i <= 1 ? 'left' : 'center' },
+    })),
+  })
+
+  const alignOf = (i) => (i <= 1 ? 'left' : i <= 3 ? 'center' : 'right')
+  const formatOf = (i) => (i === 2 || i === 3 ? INTEGER_FORMAT : i >= 4 ? CURRENCY_FORMAT : undefined)
+
+  caStats.breakdown.forEach((b, idx) => {
+    const values = [b.model, b.code, b.stock, b.sold, b.investment, b.expectedProfit, b.realizedProfit]
+    rows.push({
+      cells: values.map((v, i) => ({
+        v,
+        s: {
+          border: 'thin',
+          fill: idx % 2 === 1 ? XLSX_COLORS.gray : undefined,
+          halign: alignOf(i),
+          numFmt: formatOf(i),
+        },
+      })),
+    })
+  })
+
+  const totals = [
+    'TOTALES',
+    '',
+    '',
+    caStats.totalSold,
+    caStats.totalInvestment,
+    caStats.totalExpectedProfit,
+    caStats.totalRealizedProfit,
+  ]
+  rows.push({
+    height: 22,
+    cells: totals.map((v, i) => ({
+      v,
+      s: {
+        bold: true,
+        fill: XLSX_COLORS.total,
+        border: 'total',
+        halign: alignOf(i),
+        numFmt: formatOf(i),
+      },
+    })),
+  })
+
+  return {
+    sheetName: 'Línea CA - Carla',
+    columnWidths: [42, 20, 14, 18, 24, 26, 26],
+    rows,
+    merges,
+    freezeRows: 4,
+  }
+}
+
+// Muestra solo la fecha (YYYY-MM-DD) sin desfase por zona horaria
+const formatDate = (dateValue) => {
+  if (!dateValue) return ''
+  const match = String(dateValue).match(/^(\d{4})-(\d{2})-(\d{2})/)
+  if (match) {
+    return new Date(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+    ).toLocaleDateString()
+  }
+  const parsed = new Date(dateValue)
+  return Number.isNaN(parsed.getTime()) ? '' : parsed.toLocaleDateString()
+}
+
+const TablePagination = ({ currentPage, totalItems, onPageChange }) => {
+  const totalPages = Math.ceil(totalItems / PAGE_SIZE)
+  if (totalPages <= 1) return null
+
+  const startItem = (currentPage - 1) * PAGE_SIZE + 1
+  const endItem = Math.min(currentPage * PAGE_SIZE, totalItems)
+
+  const windowStart = Math.max(1, Math.min(currentPage - 2, totalPages - 4))
+  const windowEnd = Math.min(totalPages, windowStart + 4)
+  const pages = []
+  for (let i = windowStart; i <= windowEnd; i++) pages.push(i)
+
+  return (
+    <div className="d-flex flex-column flex-sm-row justify-content-between align-items-sm-center mt-3 gap-2">
+      <small className="text-muted">
+        Mostrando {startItem}–{endItem} de {totalItems}
+      </small>
+      <CPagination className="mb-0" size="sm">
+        <CPaginationItem
+          disabled={currentPage === 1}
+          onClick={() => onPageChange(currentPage - 1)}
+          style={{ cursor: currentPage === 1 ? 'default' : 'pointer' }}
+        >
+          Anterior
+        </CPaginationItem>
+        {pages.map((page) => (
+          <CPaginationItem
+            key={page}
+            active={page === currentPage}
+            onClick={() => onPageChange(page)}
+            style={{ cursor: 'pointer' }}
+          >
+            {page}
+          </CPaginationItem>
+        ))}
+        <CPaginationItem
+          disabled={currentPage === totalPages}
+          onClick={() => onPageChange(currentPage + 1)}
+          style={{ cursor: currentPage === totalPages ? 'default' : 'pointer' }}
+        >
+          Siguiente
+        </CPaginationItem>
+      </CPagination>
+    </div>
+  )
+}
 
 const Dashboard = () => {
   const [metrics, setMetrics] = useState({
@@ -44,6 +643,10 @@ const Dashboard = () => {
     totalSold: 0,
     totalRealizedProfit: 0,
   })
+
+  const [caPage, setCaPage] = useState(1)
+  const [lowStockPage, setLowStockPage] = useState(1)
+  const requestIdRef = useRef(0)
 
   const [selectedMonth, setSelectedMonth] = useState(String(new Date().getMonth() + 1))
   const [selectedYear, setSelectedYear] = useState(String(new Date().getFullYear()))
@@ -81,6 +684,7 @@ const Dashboard = () => {
   }
 
   const fetchDashboardData = async () => {
+    const requestId = ++requestIdRef.current
     try {
       // 1. Obtener Facturas / Ventas totales (Consulta limpia sin joins a malls)
       const { data: invoices, error: invError } = await supabase
@@ -89,6 +693,7 @@ const Dashboard = () => {
         .order('date_billing', { ascending: false })
 
       if (invError) throw invError
+      if (requestId !== requestIdRef.current) return
 
       const periodInvoices = (invoices || []).filter((inv) =>
         matchesSelectedPeriod(inv.date_billing),
@@ -120,6 +725,7 @@ const Dashboard = () => {
       const { data: bags, error: bagError } = await supabase.from('bags').select('*')
 
       if (bagError) throw bagError
+      if (requestId !== requestIdRef.current) return
 
       const activeBags = bags?.filter((b) => (b.status || '').toLowerCase() === 'active') || []
       const warehouseStock = activeBags.reduce(
@@ -133,11 +739,14 @@ const Dashboard = () => {
 
       const lowStock = activeBags.filter((b) => Number(b.warehouse_stock || 0) <= 5) || []
       setLowStockBags(lowStock)
+      setLowStockPage(1)
 
       // 4. Conteo de tiendas (Sin consultar malls)
       const { count: storesCount } = await supabase
         .from('stores')
         .select('*', { count: 'exact', head: true })
+
+      if (requestId !== requestIdRef.current) return
 
       setMetrics({
         totalSalesAmount: totalSales,
@@ -150,9 +759,12 @@ const Dashboard = () => {
       })
 
       // 5. Calcular ventas generales y mapa de ventas por código
-      const { data: deliveryDetails } = await supabase
+      const { data: deliveryDetails, error: detailsError } = await supabase
         .from('delivery_details')
         .select('sold_quantity, delivery_notes(date_delivery), bags(model_name, code_bar)')
+
+      if (detailsError) throw detailsError
+      if (requestId !== requestIdRef.current) return
 
       let bestBag = { name: 'N/A', qty: 0 }
       const salesByCode = {}
@@ -187,12 +799,8 @@ const Dashboard = () => {
         bags?.filter((b) => {
           const code = (b.code_bar || '').toLowerCase().trim()
           const model = (b.model_name || '').toLowerCase().trim()
-          return (
-            code.startsWith('ca') ||
-            code.includes('carla') ||
-            model.startsWith('ca') ||
-            model.includes('carla')
-          )
+          const carlaWord = /\bcarla\b/
+          return carlaWord.test(code) || carlaWord.test(model)
         }) || []
 
       const caBreakdown = []
@@ -232,6 +840,7 @@ const Dashboard = () => {
         totalCARealizedProfit += realizedProfit
       })
 
+      setCaPage(1)
       setCaStats({
         breakdown: caBreakdown,
         totalInvestment: totalCAInv,
@@ -246,52 +855,21 @@ const Dashboard = () => {
 
   useEffect(() => {
     fetchDashboardData()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedMonth, selectedYear])
 
-  const downloadCSV = (content, fileName) => {
-    const bom = '\uFEFF'
-    const blob = new Blob([bom + content], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.setAttribute('download', fileName)
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    URL.revokeObjectURL(url)
-  }
-
   const exportGeneralStats = () => {
-    let exportSales = metrics.totalSalesAmount
-    let exportCash = metrics.totalCashSales
-    let exportTransfer = metrics.totalTransferSales
-
-    const monthNames = [
-      '',
-      'Enero',
-      'Febrero',
-      'Marzo',
-      'Abril',
-      'Mayo',
-      'Junio',
-      'Julio',
-      'Agosto',
-      'Septiembre',
-      'Octubre',
-      'Noviembre',
-      'Diciembre',
-    ]
     const monthInt = parseInt(selectedMonth, 10)
     const yearInt = parseInt(selectedYear, 10)
-    const fileName = `Estadisticas_${monthNames[monthInt]}_${yearInt}.csv`
+    const fileName = `Estadisticas_${MONTH_NAMES[monthInt]}_${yearInt}.xlsx`
 
     const periodInvoices = (allInvoices || []).filter((inv) =>
       matchesSelectedPeriod(inv.date_billing),
     )
 
-    exportSales = 0
-    exportCash = 0
-    exportTransfer = 0
+    let exportSales = 0
+    let exportCash = 0
+    let exportTransfer = 0
 
     periodInvoices.forEach((inv) => {
       const amount = Number(inv.amount_total) || 0
@@ -304,79 +882,50 @@ const Dashboard = () => {
       }
     })
 
-    const rows = [
-      ['Métrica', 'Valor'],
-      ['Facturación Total (COP)', exportSales.toFixed(2)],
-      ['Facturación Efectivo (COP)', exportCash.toFixed(2)],
-      ['Facturación Transferencia (COP)', exportTransfer.toFixed(2)],
-      ['Notas de Entrega Activas', metrics.activeDeliveriesCount],
-      ['Total Stock Almacén', metrics.totalWarehouseStock],
-      ['Total Stock Consignado', metrics.totalConsignedStock],
-      ['Locales Totales', metrics.totalStoresCount],
-      ['Bolso Más Vendido (Modelo)', bestSellingBag.name],
-      ['Bolso Más Vendido (Cantidad)', bestSellingBag.qty],
-    ]
-
-    const csvContent = rows.map((r) => r.join(';')).join('\n')
-    downloadCSV(csvContent, fileName)
+    try {
+      const spec = buildGeneralSheetSpec({
+        title: `Estadísticas Generales - ${MONTH_NAMES[monthInt]} ${yearInt}`,
+        sales: exportSales,
+        cash: exportCash,
+        transfer: exportTransfer,
+        metrics,
+        bestSellingBag,
+      })
+      downloadXlsx(spec, fileName)
+    } catch (error) {
+      setAlertData({ response: { message: error.message }, type: 'danger' })
+    }
   }
 
   const exportCAStats = () => {
-    const monthNames = [
-      '',
-      'Enero',
-      'Febrero',
-      'Marzo',
-      'Abril',
-      'Mayo',
-      'Junio',
-      'Julio',
-      'Agosto',
-      'Septiembre',
-      'Octubre',
-      'Noviembre',
-      'Diciembre',
-    ]
     const monthInt = parseInt(selectedMonth, 10)
     const yearInt = parseInt(selectedYear, 10)
-    const fileName = `Estadisticas_CA_Carla_${monthNames[monthInt]}_${yearInt}.csv`
+    const fileName = `Estadisticas_CA_Carla_${MONTH_NAMES[monthInt]}_${yearInt}.xlsx`
 
-    const rows = [
-      [
-        'Modelo',
-        'Codigo de Barras',
-        'Stock Actual',
-        'Unidades Vendidas',
-        'Inversion Actual (COP)',
-        'Ganancia Proyectada (COP)',
-        'Ganancia Realizada (COP)',
-      ],
-    ]
-    caStats.breakdown.forEach((b) => {
-      rows.push([
-        b.model,
-        b.code,
-        b.stock,
-        b.sold,
-        b.investment.toFixed(2),
-        b.expectedProfit.toFixed(2),
-        b.realizedProfit.toFixed(2),
-      ])
-    })
-    rows.push([])
-    rows.push([
-      'TOTALES',
-      '',
-      '',
-      caStats.totalSold,
-      caStats.totalInvestment.toFixed(2),
-      caStats.totalExpectedProfit.toFixed(2),
-      caStats.totalRealizedProfit.toFixed(2),
-    ])
-
-    const csvContent = rows.map((r) => r.join(';')).join('\n')
-    downloadCSV(csvContent, fileName)
+    try {
+      const spec = buildCASheetSpec({
+        periodLabel: `${MONTH_NAMES[monthInt]} ${yearInt}`,
+        caStats,
+      })
+      downloadXlsx(spec, fileName)
+    } catch (error) {
+      setAlertData({ response: { message: error.message }, type: 'danger' })
+    }
   }
+
+  const caTotalPages = Math.max(1, Math.ceil(caStats.breakdown.length / PAGE_SIZE))
+  const currentCaPage = Math.min(caPage, caTotalPages)
+  const paginatedCaBreakdown = caStats.breakdown.slice(
+    (currentCaPage - 1) * PAGE_SIZE,
+    currentCaPage * PAGE_SIZE,
+  )
+
+  const lowStockTotalPages = Math.max(1, Math.ceil(lowStockBags.length / PAGE_SIZE))
+  const currentLowStockPage = Math.min(lowStockPage, lowStockTotalPages)
+  const paginatedLowStock = lowStockBags.slice(
+    (currentLowStockPage - 1) * PAGE_SIZE,
+    currentLowStockPage * PAGE_SIZE,
+  )
 
   return (
     <div className="p-3">
@@ -547,8 +1096,8 @@ const Dashboard = () => {
                       </CTableDataCell>
                     </CTableRow>
                   ) : (
-                    caStats.breakdown.map((item, idx) => (
-                      <CTableRow key={`${item.code || 'item'}-${idx}`}>
+                    paginatedCaBreakdown.map((item, idx) => (
+                      <CTableRow key={`${item.code || 'item'}-${(currentCaPage - 1) * PAGE_SIZE + idx}`}>
                         <CTableDataCell className="fw-semibold">{item.model}</CTableDataCell>
                         <CTableDataCell>
                           <CBadge color="secondary">{item.code}</CBadge>
@@ -571,6 +1120,11 @@ const Dashboard = () => {
                   )}
                 </CTableBody>
               </CTable>
+              <TablePagination
+                currentPage={currentCaPage}
+                totalItems={caStats.breakdown.length}
+                onPageChange={setCaPage}
+              />
             </CCardBody>
           </CCard>
         </CCol>
@@ -595,10 +1149,16 @@ const Dashboard = () => {
                     <CTableRow key={inv.invoice_id ? `${inv.invoice_id}-${idx}` : idx}>
                       <CTableDataCell>#{inv.invoice_id}</CTableDataCell>
                       <CTableDataCell>
-                        {new Date(inv.date_billing).toLocaleDateString()}
+                        {formatDate(inv.date_billing)}
                       </CTableDataCell>
                       <CTableDataCell>
-                        <CBadge color={inv.payment_method === 'Cash' ? 'success' : 'info'}>
+                        <CBadge
+                          color={
+                            ['cash', 'efectivo'].includes((inv.payment_method || '').toLowerCase())
+                              ? 'success'
+                              : 'info'
+                          }
+                        >
                           {inv.payment_method}
                         </CBadge>
                       </CTableDataCell>
@@ -635,7 +1195,7 @@ const Dashboard = () => {
                   </CTableRow>
                 </CTableHead>
                 <CTableBody>
-                  {lowStockBags.map((bag, idx) => (
+                  {paginatedLowStock.map((bag, idx) => (
                     <CTableRow key={bag.bag_id ? `${bag.bag_id}-${idx}` : idx}>
                       <CTableDataCell>{bag.model_name}</CTableDataCell>
                       <CTableDataCell>
@@ -655,6 +1215,11 @@ const Dashboard = () => {
                   )}
                 </CTableBody>
               </CTable>
+              <TablePagination
+                currentPage={currentLowStockPage}
+                totalItems={lowStockBags.length}
+                onPageChange={setLowStockPage}
+              />
             </CCardBody>
           </CCard>
         </CCol>
